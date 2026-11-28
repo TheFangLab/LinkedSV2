@@ -15,7 +15,9 @@
 
 Download the pre-built executable from the GitHub release page:
 
-<https://github.com/TheFangLab/LinkedSV2/releases>
+```
+wget https://github.com/TheFangLab/LinkedSV2/releases/download/v2.0.0/linkedsv
+```
 
 Then make the executable runnable and verify the installation:
 
