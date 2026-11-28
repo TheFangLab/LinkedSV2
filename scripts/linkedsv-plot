@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Evidence plots for the PASS large SV calls of a LinkedSV 2.0 run.
+
+usage: linkedsv-plot <prefix>.plot_data.tsv.gz [output_directory]
+
+Run `linkedsv ... --plot-data` first; it writes <prefix>.plot_data.tsv.gz next to the other outputs.  Needs Python 3
+with numpy and matplotlib.  Figures (in output_directory, default: images/ next to the data file):
+
+  read_depth/<prefix>.<ID>.read_depth.png        intra-chromosomal calls: read depth in 500 bp bins from start1 - L
+                                                  to end2 + L (L = SV length); grey = all reads, black = MAPQ >= 20;
+                                                  red: breakpoints; blue: genome-wide mean depth
+  twin_window_barcode_similarity/<prefix>.<ID>.{both_breakpoints|breakpoint1|breakpoint2}.twin_window_barcode_similarity.png
+                                                  inversions and translocations: -log10 P of the twin-window
+                                                  barcode-overlap test along the breakpoint region(s)
+  2D_heatmap/<prefix>.<ID>.heatmap.png           barcodes shared by every pair of 1 kb bins within +-100 kb of
+                                                  breakpoint 1 (x) and breakpoint 2 (y), capped at 100
+"""
+import gzip
+import os
+import sys
+
+
+def heatmap_cmap():
+    """1.0.1's colour map: white -> the middle colour of brg_r -> black, 1,000 steps."""
+    import numpy as np
+    from matplotlib import colormaps
+    from matplotlib.colors import ListedColormap
+    mid = colormaps["brg_r"].resampled(1000)(np.linspace(0, 1, 1000))[500]
+    lo = np.linspace([1.0, 1.0, 1.0, 1.0], mid, 500)
+    hi = np.linspace(mid, [0.0, 0.0, 0.0, 1.0], 500)
+    return ListedColormap(np.vstack([lo, hi]))
+
+
+def floats(s):
+    return [float(x) for x in s.split(",")] if s else []
+
+
+def read_data(path):
+    meta, calls, order = None, {}, []
+    with gzip.open(path, "rt") as fh:
+        for line in fh:
+            c = line.rstrip("\n").split("\t")
+            if c[0] == "meta":
+                meta = dict(prefix=c[1], wg_mean=float(c[2]), depth_bin=int(c[3]), heatmap_bin=int(c[4]),
+                            heatmap_max=int(c[5]), dbo_bin=int(c[6]))
+            elif c[0] == "call":
+                calls[c[1]] = dict(id=c[1], svtype=c[2], chrm1=c[3], start1=int(c[4]), end1=int(c[5]), chrm2=c[6],
+                                   start2=int(c[7]), end2=int(c[8]), len1=int(c[9]), len2=int(c[10]), twin=[])
+                order.append(c[1])
+            elif c[0] == "depth":
+                calls[c[1]]["depth"] = dict(i0=int(c[2]), tot=floats(c[3]), hi=floats(c[4]))
+            elif c[0] == "twin":
+                calls[c[1]]["twin"].append(dict(label=c[2], chrom=c[3], bk1=int(c[4]), bk2=int(c[5]), i0=int(c[6]),
+                                                logp=floats(c[7])))
+            elif c[0] == "heatmap":
+                calls[c[1]]["heatmap"] = dict(b0_1=int(c[2]), b0_2=int(c[3]), nx=int(c[4]), ny=int(c[5]),
+                                              values=[int(x) for x in c[6].split(",")] if c[6] else [])
+    if meta is None:
+        sys.exit(f"{path}: not a LinkedSV plot data file")
+    return meta, [calls[i] for i in order]
+
+
+def plot_read_depth(plt, np, out, c, meta):
+    d = c["depth"]
+    pos1, pos2 = c["start1"], c["end2"]
+    if pos2 < pos1:
+        pos1, pos2 = pos2, pos1
+    sv_len = max(pos2 - pos1, 1)
+    s, e = max(0, pos1 - sv_len), min(c["len1"], pos2 + sv_len)
+    tot, hi = np.array(d["tot"]), np.array(d["hi"])
+    x = (np.arange(len(tot)) + d["i0"]) * meta["depth_bin"]
+    ymax = max(float(np.mean(tot)) * 3, meta["wg_mean"] * 2) or 1.0
+    fig = plt.figure(figsize=(10, 5))
+    plt.title(f"Read depth ({c['id']}, {c['end2'] - c['start1']} bp {c['svtype']})")
+    plt.xlabel(f"{c['chrm1']} position")
+    plt.ylabel("Read depth")
+    plt.plot(x, tot, "-", color="grey")
+    plt.plot(x, hi, "-", color="black")
+    plt.axis([s, e, 0, ymax])
+    plt.axvline(x=pos1, color="r", linestyle="--")
+    plt.axvline(x=pos2, color="r", linestyle="--")
+    plt.axhline(y=meta["wg_mean"], color="b", linestyle="--")
+    plt.ticklabel_format(axis="both", style="plain")
+    plt.xticks([s, pos1, pos2, e])
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
+def plot_twin_window(plt, np, out, c, t, meta):
+    y = np.nan_to_num(np.array(t["logp"], dtype=float), nan=0.0, posinf=0.0)
+    x = (np.arange(len(y)) + t["i0"]) * meta["dbo_bin"]
+    xmin, xmax = int(x[0]), int(x[-1])
+    titles = {"both_breakpoints": "breakpoint 1 and 2", "breakpoint1": "breakpoint 1", "breakpoint2": "breakpoint 2"}
+    fig = plt.figure(figsize=(10, 5))
+    plt.title(f"{c['id']}, {c['svtype']} ({titles.get(t['label'], t['label'])})")
+    plt.xlabel(f"{t['chrom']} position")
+    plt.ylabel("-log10(P-value)")
+    plt.plot(x, y, "-", color="black")
+    plt.axis([xmin, max(xmax, xmin + 1), 0, max(float(y.max()), 1.0)])
+    plt.axvline(x=t["bk1"], color="r", linestyle="--")
+    plt.axvline(x=t["bk2"], color="r", linestyle="--")
+    plt.ticklabel_format(axis="x", style="plain")
+    plt.xticks(np.linspace(xmin, xmax, 5))
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
+def plot_heatmap(plt, np, out, c, meta, cmap):
+    h = c["heatmap"]
+    mat = np.array(h["values"], dtype=float).reshape(h["ny"], h["nx"])
+    ny, nx = mat.shape
+    vmax = meta["heatmap_max"]
+    fig = plt.figure(figsize=(10, 10))
+    ax = plt.gca()
+    im = ax.imshow(mat, origin="lower", cmap=cmap, vmin=0, vmax=vmax, interpolation="nearest", extent=[0, nx, 0, ny])
+    ax.set_aspect("equal")
+    plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    for spine in ax.spines.values():
+        spine.set_linewidth(2)
+    step_x, step_y = max(1, nx // 10), max(1, ny // 10)
+    ax.set_xticks(np.arange(0, nx, step_x) + 0.5)
+    ax.set_xticklabels([str((h["b0_1"] + i) * meta["heatmap_bin"]) for i in range(0, nx, step_x)], rotation="vertical")
+    ax.set_yticks(np.arange(0, ny, step_y) + 0.5)
+    ax.set_yticklabels([str((h["b0_2"] + i) * meta["heatmap_bin"]) for i in range(0, ny, step_y)])
+    ax.set_xlim(0, nx)
+    ax.set_ylim(0, ny)
+    plt.xlabel(c["chrm1"])
+    plt.ylabel(c["chrm2"])
+    plt.title(f"Number of overlapping barcodes ({c['id']}, {c['svtype']})")
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if len(argv) >= 2 else 2
+    path = argv[1]
+    out_dir = argv[2] if len(argv) > 2 else os.path.join(os.path.dirname(os.path.abspath(path)), "images")
+    try:
+        import numpy as np
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        sys.exit("linkedsv-plot needs numpy and matplotlib (pip install numpy matplotlib)")
+    meta, calls = read_data(path)
+    sub = {k: os.path.join(out_dir, k) for k in ("read_depth", "twin_window_barcode_similarity", "2D_heatmap")}
+    for d in sub.values():
+        os.makedirs(d, exist_ok=True)
+    cmap = heatmap_cmap()
+    prefix = meta["prefix"]
+    n = 0
+    for c in calls:
+        try:
+            if "depth" in c:
+                plot_read_depth(plt, np, os.path.join(sub["read_depth"], f"{prefix}.{c['id']}.read_depth.png"), c, meta)
+                n += 1
+            for t in c["twin"]:
+                plot_twin_window(plt, np, os.path.join(sub["twin_window_barcode_similarity"],
+                                                       f"{prefix}.{c['id']}.{t['label']}.twin_window_barcode_similarity.png"),
+                                 c, t, meta)
+                n += 1
+            if "heatmap" in c:
+                plot_heatmap(plt, np, os.path.join(sub["2D_heatmap"], f"{prefix}.{c['id']}.heatmap.png"), c, meta, cmap)
+                n += 1
+        except Exception as e:  # one figure must not stop the others
+            print(f"could not plot {c['id']}: {e}", file=sys.stderr)
+    print(f"wrote {n} evidence plot(s) for {len(calls)} call(s) in {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
